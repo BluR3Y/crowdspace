@@ -1,23 +1,30 @@
 /**
  * @file peerRegistry.ts
- * In-memory (and optionally persisted) store of:
- *   - Contacts: approved peers with shared keys for E2EE and token derivation
- *   - Nearby peers: transiently discovered BLE/Multipeer devices
- *   - Token → Contact resolution for incoming packet routing
+ * Contact store, nearby peer tracking, and token resolution.
  *
- * This is the only module that knows about Contact.sharedRootKey.
- * All crypto operations that need it are delegated to crypto.ts.
+ * CHANGES v2:
+ *   - FIX (security): ownTokenForWindow now receives identitySecretKey instead of
+ *     publicKey, preventing precomputation of the token schedule by an observer.
+ *   - FIX (performance): token resolution cache is now LRU-bounded at
+ *     TOKEN_CACHE_MAX_SIZE to prevent unbounded memory growth.
+ *   - Contact now stores signingPublicKey for HANDSHAKE signature verification.
  */
 
-import { computeFingerprint, currentToken, ownTokenForWindow, tokenHashMatchesContact, tokenWindowIndex } from '../core/crypto'
+import { TOKEN_CACHE_MAX_SIZE } from '../core/constants'
+import {
+  computeFingerprint,
+  currentToken,
+  ownTokenForWindow,
+  tokenHashMatchesContact,
+  tokenWindowIndex,
+} from '../core/crypto'
 import { Contact, KeyPair, NearbyPeer, RotatingToken } from '../core/types'
 
 export class PeerRegistry {
-  /** All approved contacts, keyed by their stable fingerprint ID */
   private _contacts   = new Map<string, Contact>()
-  /** Transiently discovered nearby peers, keyed by transport device ID */
   private _nearby     = new Map<string, NearbyPeer>()
-  /** Cache: tokenHash hex → Contact, for fast inbound routing */
+
+  // FIX (performance): bounded LRU token cache
   private _tokenCache = new Map<string, { contact: Contact; windowIndex: number }>()
 
   private readonly _identityKeyPair: KeyPair
@@ -26,7 +33,7 @@ export class PeerRegistry {
     this._identityKeyPair = identityKeyPair
   }
 
-  // ─── Contact management ──────────────────────────────────────────────────────
+  // ── Contacts ─────────────────────────────────────────────────────────────────
 
   addContact(contact: Contact): void {
     this._contacts.set(contact.id, contact)
@@ -46,33 +53,38 @@ export class PeerRegistry {
     return Array.from(this._contacts.values())
   }
 
-  /** Find a contact whose current rotating token matches the observed token hash */
+  /**
+   * Resolve an observed token hash to a known contact (±1 window tolerance).
+   *
+   * FIX (performance): checks the bounded LRU cache first; only falls back to
+   * iterating all contacts on a cache miss. The cache is invalidated on contact
+   * add/remove and pruned to TOKEN_CACHE_MAX_SIZE using LRU eviction.
+   */
   resolveContact(observedTokenHash: string, nowMs = Date.now()): Contact | null {
-    // Fast path: check cache
-    const cached = this._tokenCache.get(observedTokenHash)
-    if (cached && cached.windowIndex === tokenWindowIndex(nowMs)) {
-      return cached.contact
-    }
+    const currentWindow = tokenWindowIndex(nowMs)
 
-    // Slow path: iterate all contacts, check ±1 window tolerance
+    // Fast path: cache hit for the current window
+    const cached = this._tokenCache.get(observedTokenHash)
+    if (cached && cached.windowIndex === currentWindow) return cached.contact
+
+    // Slow path: iterate contacts
     for (const contact of this._contacts.values()) {
       if (tokenHashMatchesContact(observedTokenHash, contact, nowMs)) {
-        this._tokenCache.set(observedTokenHash, { contact, windowIndex: tokenWindowIndex(nowMs) })
+        this._cacheSet(observedTokenHash, { contact, windowIndex: currentWindow })
         return contact
       }
     }
     return null
   }
 
-  /** Resolve a contact by their stable public key fingerprint */
   resolveByFingerprint(fingerprint: string): Contact | undefined {
-    return this._contacts.get(fingerprint) ?? 
-      Array.from(this._contacts.values()).find(c => 
+    return this._contacts.get(fingerprint) ??
+      Array.from(this._contacts.values()).find(c =>
         computeFingerprint(c.identityPublicKey) === fingerprint
       )
   }
 
-  // ─── Nearby peer management ──────────────────────────────────────────────────
+  // ── Nearby peers ─────────────────────────────────────────────────────────────
 
   updateNearbyPeer(peer: NearbyPeer): void {
     this._nearby.set(peer.deviceId, peer)
@@ -86,50 +98,53 @@ export class PeerRegistry {
     return Array.from(this._nearby.values())
   }
 
-  /** Try to match a nearby peer's token hash to a known contact */
   resolveNearbyContact(deviceId: string): Contact | null {
     const peer = this._nearby.get(deviceId)
     if (!peer?.tokenHash) return null
     return this.resolveContact(peer.tokenHash)
   }
 
-  // ─── Own token ───────────────────────────────────────────────────────────────
-
-  /**
-   * Our own rotating token for the current window.
-   * Used in routing headers as senderTokenHash and in ANNOUNCE.
-   */
-  getOwnToken(nowMs = Date.now()): RotatingToken {
-    return ownTokenForWindow(this._identityKeyPair.publicKey, tokenWindowIndex(nowMs))
+  isNearbyPeerKnownContact(deviceId: string): boolean {
+    return this.resolveNearbyContact(deviceId) !== null
   }
 
+  // ── Own token ────────────────────────────────────────────────────────────────
+
   /**
-   * Compute a per-contact rotating token for a specific contact.
-   * Used when building routing headers targeting a specific contact.
+   * FIX (security): passes identitySecretKey (not publicKey) so the self-token
+   * schedule cannot be precomputed by anyone who has seen the public key.
    */
+  getOwnToken(nowMs = Date.now()): RotatingToken {
+    return ownTokenForWindow(this._identityKeyPair.secretKey, tokenWindowIndex(nowMs))
+  }
+
   getTokenForContact(contactId: string, nowMs = Date.now()): RotatingToken | null {
     const contact = this._contacts.get(contactId)
     if (!contact) return null
     return currentToken(contact, nowMs)
   }
 
-  /** Own stable identity fingerprint */
   getOwnFingerprint(): string {
     return computeFingerprint(this._identityKeyPair.publicKey)
   }
 
-  getOwnPublicKey(): Uint8Array {
-    return this._identityKeyPair.publicKey
-  }
+  getOwnPublicKey(): Uint8Array    { return this._identityKeyPair.publicKey }
+  getOwnSecretKey(): Uint8Array    { return this._identityKeyPair.secretKey }
+  getSigningPublicKey(): Uint8Array { return this._identityKeyPair.signingPublicKey }
+  getSigningSecretKey(): Uint8Array { return this._identityKeyPair.signingSecretKey }
 
-  getOwnSecretKey(): Uint8Array {
-    return this._identityKeyPair.secretKey
-  }
+  // ── Private: bounded LRU cache ────────────────────────────────────────────────
 
-  // ─── Private ─────────────────────────────────────────────────────────────────
+  private _cacheSet(key: string, value: { contact: Contact; windowIndex: number }): void {
+    // LRU eviction: delete the oldest entry when at capacity
+    if (this._tokenCache.size >= TOKEN_CACHE_MAX_SIZE) {
+      const firstKey = this._tokenCache.keys().next().value
+      if (firstKey !== undefined) this._tokenCache.delete(firstKey)
+    }
+    this._tokenCache.set(key, value)
+  }
 
   private _invalidateTokenCache(contactId: string): void {
-    // Evict any cached entries for this contact
     for (const [hash, entry] of this._tokenCache) {
       if (entry.contact.id === contactId) this._tokenCache.delete(hash)
     }

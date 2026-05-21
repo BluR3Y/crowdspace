@@ -13,9 +13,20 @@
         "NSBluetoothAlwaysUsageDescription": "Used to communicate with nearby devices over BLE mesh.",
         "NSBluetoothPeripheralUsageDescription": "Used to advertise this device to nearby peers.",
         "NSLocalNetworkUsageDescription": "Used for peer-to-peer communication via Multipeer Connectivity.",
-        "NSBonjourServices": ["_meshnet._tcp", "_meshnet._udp"],
-        "UIBackgroundModes": ["bluetooth-central", "bluetooth-peripheral"]
-      }
+        "NSBonjourServices": [
+          "_meshnet._tcp",
+          "_meshnet._udp",
+          "_meshnet._tcp",
+          "_meshnet._udp"
+        ],
+        "UIBackgroundModes": [
+          "bluetooth-central",
+          "bluetooth-peripheral",
+          "bluetooth-central",
+          "bluetooth-peripheral"
+        ]
+      },
+      "bundleIdentifier": "com.anonymous.mobile"
     },
     "android": {
       "adaptiveIcon": {

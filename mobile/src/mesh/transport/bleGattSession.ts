@@ -2,49 +2,45 @@
  * @file bleGattSession.ts
  * Manages a single active GATT connection to one remote peer.
  *
- * Responsibilities:
- *  - Connect / disconnect lifecycle
- *  - Android MTU negotiation (Design choice 4)
- *  - Chunked writes to CHAR_INBOX and CHAR_RELAY
- *  - Subscribing to CHAR_ACK notifications
- *  - Reading CHAR_ANNOUNCE on connect to identify the peer
- *  - Reassembling inbound chunked streams from CHAR_INBOX / CHAR_RELAY
- *
- * One BleGattSession instance exists per connected peer. The BleTransport
- * manages the pool of sessions.
+ * CHANGES v2:
+ *   - FIX (reliability): CHAR_INBOX now uses confirmed 'write' for every chunk.
+ *     GATT confirmed writes have link-layer retransmission (up to 30 retries)
+ *     before surfacing an error, eliminating silent chunk loss. CHAR_RELAY keeps
+ *     'writeWithoutResponse' since relay throughput matters more than reliability.
+ *   - FIX (reliability + battery): idle close is now differentiated by peer type:
+ *     known contacts stay connected for 60s, unknown peers for 10s.
+ *   - FIX (performance): stale stream eviction removed from this class; it is now
+ *     handled by one global timer in BleTransport, eliminating N concurrent timers.
  */
 
 import {
-    connect,
-    disconnect,
-    discoverServices,
-    readCharacteristic,
-    requestMTU,
-    subscribeToCharacteristic,
-    unsubscribeFromCharacteristic,
-    writeCharacteristic,
+  connect,
+  disconnect,
+  discoverServices,
+  readCharacteristic,
+  requestMTU,
+  subscribeToCharacteristic,
+  unsubscribeFromCharacteristic,
+  writeCharacteristic,
 } from 'munim-bluetooth'
-import {
-    Platform,
-} from 'react-native'
+import { Platform } from 'react-native'
 
 import {
-    CHAR_ACK,
-    CHAR_ANNOUNCE,
-    CHAR_INBOX,
-    CHAR_RELAY,
-    GATT_CONNECT_TIMEOUT_MS,
-    GATT_IDLE_CLOSE_MS,
-    MESH_SERVICE_UUID,
-    STREAM_ASSEMBLY_TIMEOUT_MS,
-    TARGET_MTU
+  CHAR_ACK,
+  CHAR_ANNOUNCE,
+  CHAR_INBOX,
+  CHAR_RELAY,
+  GATT_CONNECT_TIMEOUT_MS,
+  KNOWN_CONTACT_IDLE_MS,
+  MESH_SERVICE_UUID,
+  TARGET_MTU,
+  UNKNOWN_PEER_IDLE_MS,
 } from '../core/constants'
-import { bytesToHex, chunkBytes, evictStaleStreams, feedChunk, hexToBytes, unpackAnnounce } from '../core/encoding'
+import { bytesToHex, chunkBytes, feedChunk, hexToBytes, unpackAnnounce } from '../core/encoding'
 import { PendingStream } from '../core/types'
 
 export type SessionState = 'disconnected' | 'connecting' | 'connected' | 'error'
 
-/** Callbacks provided by BleTransport to be called by the session */
 export interface SessionCallbacks {
   onAnnounce(deviceId: string, tokenHash: string, pubkeyFingerprint: string): void
   onPacketAssembled(deviceId: string, raw: Uint8Array, charUUID: string): void
@@ -56,20 +52,31 @@ export class BleGattSession {
 
   private _state: SessionState = 'disconnected'
   private _streamId = 0
-  private _pendingStreams = new Map<string, PendingStream>()
-  private _staleEvictInterval: ReturnType<typeof setInterval> | null = null
+
+  // FIX (performance): _pendingStreams is still here but eviction is driven
+  // externally by BleTransport's single global timer instead of a per-session interval.
+  readonly pendingStreams = new Map<string, PendingStream>()
+
   private _idleTimer: ReturnType<typeof setTimeout> | null = null
   private _callbacks: SessionCallbacks
-  private _removeAckListener: (() => void) | null = null
+
+  // FIX (reliability + battery): differentiated idle duration
+  private readonly _idleCloseMs: number
 
   get state(): SessionState { return this._state }
 
-  constructor(deviceId: string, callbacks: SessionCallbacks) {
-    this.deviceId  = deviceId
-    this._callbacks = callbacks
+  constructor(
+    deviceId:       string,
+    callbacks:      SessionCallbacks,
+    isKnownContact: boolean,   // FIX: drives idle close duration
+  ) {
+    this.deviceId      = deviceId
+    this._callbacks    = callbacks
+    // FIX (reliability + battery): 60s for contacts, 10s for unknowns
+    this._idleCloseMs  = isKnownContact ? KNOWN_CONTACT_IDLE_MS : UNKNOWN_PEER_IDLE_MS
   }
 
-  // ── Connect ────────────────────────────────────────────────────────────────
+  // ── Connect ──────────────────────────────────────────────────────────────────
 
   async open(): Promise<void> {
     if (this._state !== 'disconnected') return
@@ -86,68 +93,52 @@ export class BleGattSession {
       throw err
     }
 
-    // Negotiate MTU on Android (iOS handles this internally)
     if (Platform.OS === 'android') {
-      try {
-        await requestMTU(this.deviceId, TARGET_MTU)
-      } catch {
-        // Non-fatal: continue with default MTU
-      }
+      try { await requestMTU(this.deviceId, TARGET_MTU) } catch { /* non-fatal */ }
     }
 
-    // Discover services and verify the peer supports our mesh service
     const services = await discoverServices(this.deviceId)
-    const meshSvc  = services.find(s => s.uuid.toLowerCase() === MESH_SERVICE_UUID.toLowerCase())
-    if (!meshSvc) {
+    const hasMesh  = services.some(s => s.uuid.toLowerCase() === MESH_SERVICE_UUID.toLowerCase())
+    if (!hasMesh) {
       await disconnect(this.deviceId)
       this._state = 'error'
-      throw new Error(`Peer ${this.deviceId} does not advertise mesh service`)
+      throw new Error(`Peer ${this.deviceId} does not expose mesh service`)
     }
 
-    // Read ANNOUNCE to identify the peer
     try {
       const announced = await readCharacteristic(this.deviceId, MESH_SERVICE_UUID, CHAR_ANNOUNCE)
       if (announced?.value) {
         const { tokenHash, pubkeyFingerprint } = unpackAnnounce(hexToBytes(announced.value))
-        this._callbacks.onAnnounce(
-          this.deviceId,
-          bytesToHex(tokenHash),
-          bytesToHex(pubkeyFingerprint),
-        )
+        this._callbacks.onAnnounce(this.deviceId, bytesToHex(tokenHash), bytesToHex(pubkeyFingerprint))
       }
-    } catch {
-      // Non-fatal: peer may have just rotated their token
-    }
+    } catch { /* token may have just rotated */ }
 
-    // Subscribe to ACK notifications
     subscribeToCharacteristic(this.deviceId, MESH_SERVICE_UUID, CHAR_ACK)
 
     this._state = 'connected'
-    this._startStaleEviction()
     this._resetIdleTimer()
   }
 
-  // ── Disconnect ─────────────────────────────────────────────────────────────
+  // ── Disconnect ────────────────────────────────────────────────────────────────
 
   close(): void {
-    this._clearTimers()
-    if (this._removeAckListener) {
-      this._removeAckListener()
-      this._removeAckListener = null
-    }
+    this._clearIdle()
     try {
       unsubscribeFromCharacteristic(this.deviceId, MESH_SERVICE_UUID, CHAR_ACK)
       disconnect(this.deviceId)
     } catch { /* best effort */ }
     this._state = 'disconnected'
-    this._pendingStreams.clear()
+    this.pendingStreams.clear()
   }
 
-  // ── Send ───────────────────────────────────────────────────────────────────
+  // ── Send ──────────────────────────────────────────────────────────────────────
 
   /**
-   * Write a MeshPacket byte array to CHAR_INBOX (destined for this peer)
-   * or CHAR_RELAY (epidemic relay), chunked to fit the ATT MTU.
+   * Write a packet to this peer, chunked to fit the ATT MTU.
+   *
+   * FIX (reliability): INBOX uses 'write' (GATT confirmed, link-layer retransmitted)
+   * for every chunk. RELAY uses 'writeWithoutResponse' (fire-and-forget) because
+   * epidemic relay prioritises throughput over per-packet reliability.
    */
   async sendPacket(raw: Uint8Array, relay = false): Promise<void> {
     if (this._state !== 'connected') throw new Error(`Session not connected: ${this.deviceId}`)
@@ -156,58 +147,49 @@ export class BleGattSession {
     const streamId  = this._nextStreamId()
     const chunks    = chunkBytes(raw, streamId)
 
+    // FIX (reliability): confirmed writes for INBOX, unconfirmed for RELAY
+    const writeType = relay ? 'writeWithoutResponse' : 'write'
+
     for (const chunk of chunks) {
       await writeCharacteristic(
         this.deviceId,
         MESH_SERVICE_UUID,
         charUUID,
         bytesToHex(chunk),
-        'writeWithoutResponse',
+        writeType,
       )
     }
 
     this._resetIdleTimer()
   }
 
-  // ── Inbound write handler (called by BleTransport event listener) ──────────
+  // ── Inbound chunk handler ────────────────────────────────────────────────────
 
-  /**
-   * Called by BleTransport whenever a peripheralWriteRequest arrives for
-   * CHAR_INBOX or CHAR_RELAY from this peer (peripheral-side) OR when a
-   * characteristicValueChanged event arrives (central-side — peer is peripheral).
-   */
   handleInboundFrame(charUUID: string, frame: Uint8Array): void {
-    const assembled = feedChunk(this._pendingStreams, `${this.deviceId}:${charUUID}`, frame)
+    const key      = `${this.deviceId}:${charUUID}`
+    const assembled = feedChunk(this.pendingStreams, key, frame)
     if (assembled) {
       this._callbacks.onPacketAssembled(this.deviceId, assembled, charUUID)
     }
     this._resetIdleTimer()
   }
 
-  // ── Private ────────────────────────────────────────────────────────────────
+  // ── Private ───────────────────────────────────────────────────────────────────
 
   private _nextStreamId(): number {
     this._streamId = (this._streamId + 1) % 256
     return this._streamId
   }
 
-  private _startStaleEviction(): void {
-    this._staleEvictInterval = setInterval(() => {
-      evictStaleStreams(this._pendingStreams, STREAM_ASSEMBLY_TIMEOUT_MS)
-    }, STREAM_ASSEMBLY_TIMEOUT_MS)
-  }
-
   private _resetIdleTimer(): void {
-    if (this._idleTimer) clearTimeout(this._idleTimer)
+    this._clearIdle()
     this._idleTimer = setTimeout(() => {
-      // Close idle sessions to free radio resources for other peers
       this.close()
       this._callbacks.onDisconnected(this.deviceId)
-    }, GATT_IDLE_CLOSE_MS)
+    }, this._idleCloseMs)
   }
 
-  private _clearTimers(): void {
-    if (this._staleEvictInterval) { clearInterval(this._staleEvictInterval); this._staleEvictInterval = null }
-    if (this._idleTimer)          { clearTimeout(this._idleTimer);           this._idleTimer          = null }
+  private _clearIdle(): void {
+    if (this._idleTimer) { clearTimeout(this._idleTimer); this._idleTimer = null }
   }
 }

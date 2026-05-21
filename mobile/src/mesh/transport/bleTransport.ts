@@ -1,107 +1,93 @@
 /**
  * @file bleTransport.ts
- * BLE transport layer — owns the pool of active BleGattSessions and
- * wires up all munim-bluetooth events into the session and packet pipeline.
+ * BLE transport layer — owns the GATT session pool.
  *
- * This module is the only place that imports from 'munim-bluetooth'.
- * All other mesh modules talk to BleTransport via its clean TypeScript API.
+ * CHANGES v2:
+ *   - FIX (performance): one global stale-stream eviction timer replaces the
+ *     N per-session timers that previously ran concurrently.
+ *   - FIX (reliability + battery): sessions are opened with isKnownContact=true/false
+ *     so each session applies the correct idle close duration.
  */
 
 import {
-    addEventListener,
-    setServices,
-    startAdvertising,
-    stopAdvertising,
-    stopScan,
-    updateCharacteristicValue,
+  addEventListener,
+  setServices,
+  startAdvertising,
+  stopAdvertising,
+  stopScan,
+  updateCharacteristicValue,
 } from 'munim-bluetooth'
 
 import {
-    CHAR_ACK,
-    CHAR_ANNOUNCE,
-    CHAR_INBOX,
-    CHAR_RELAY,
-    MAX_CONCURRENT_CONNECTIONS,
-    MESH_SERVICE_UUID,
+  CHAR_ACK,
+  CHAR_ANNOUNCE,
+  CHAR_INBOX,
+  CHAR_RELAY,
+  MAX_CONCURRENT_CONNECTIONS,
+  MESH_SERVICE_UUID,
+  STREAM_ASSEMBLY_TIMEOUT_MS,
 } from '../core/constants'
-import { bytesToHex, hexToBytes } from '../core/encoding'
+import { bytesToHex, evictStaleStreams, hexToBytes } from '../core/encoding'
 import { BleGattSession, SessionCallbacks } from './bleGattSession'
 
 export interface BleTransportConfig {
-  /** Current ANNOUNCE payload (16 bytes): tokenHash(8) + pubkeyFingerprint(8) */
   announcePayload: Uint8Array
-  /** Service UUID list to advertise (just [MESH_SERVICE_UUID] normally) */
-  serviceUUIDs?:  string[]
+  serviceUUIDs?:   string[]
   localName?:      string
 }
 
-/**
- * Callbacks that BleTransport calls upward into PacketHandler / MeshEngine
- */
 export interface BleTransportCallbacks {
-  /** A fully assembled raw packet arrived from peerId over BLE */
   onPacket(peerId: string, raw: Uint8Array, isRelay: boolean): void
-  /** A peer connected (session opened + ANNOUNCE read) */
   onPeerConnected(peerId: string, tokenHash: string, pubkeyFingerprint: string): void
-  /** A peer disconnected */
   onPeerDisconnected(peerId: string): void
-  /** ACK notification received from a peer */
-  onAck(peerId: string, acknowledgedPacketId: string): void
+  onAck(peerId: string, acknowledgedPacketIdHex: string): void
+  /** Called so BleTransport can ask whether a device ID maps to a known contact */
+  isKnownContact(deviceId: string): boolean
 }
 
 export class BleTransport {
   private _sessions     = new Map<string, BleGattSession>()
   private _cleanupFns:  (() => void)[] = []
   private _callbacks:   BleTransportCallbacks
-  private _announceHex  = ''
   private _running      = false
+
+  // FIX (performance): single global eviction timer for all session stream caches
+  private _evictTimer:  ReturnType<typeof setInterval> | null = null
 
   constructor(callbacks: BleTransportCallbacks) {
     this._callbacks = callbacks
   }
 
-  // ─── Lifecycle ──────────────────────────────────────────────────────────────
+  // ── Lifecycle ────────────────────────────────────────────────────────────────
 
   start(config: BleTransportConfig): void {
     if (this._running) return
     this._running = true
 
-    this._announceHex = bytesToHex(config.announcePayload)
-
-    // Register our GATT service with all four characteristics
     setServices([
       {
         uuid: MESH_SERVICE_UUID,
         characteristics: [
-          {
-            uuid:       CHAR_ANNOUNCE,
-            properties: ['read', 'notify'],
-            value:      this._announceHex,
-          },
-          {
-            uuid:       CHAR_INBOX,
-            properties: ['write', 'writeWithoutResponse'],
-            value:      '',
-          },
-          {
-            uuid:       CHAR_RELAY,
-            properties: ['write', 'writeWithoutResponse'],
-            value:      '',
-          },
-          {
-            uuid:       CHAR_ACK,
-            properties: ['notify'],
-            value:      '',
-          },
+          { uuid: CHAR_ANNOUNCE, properties: ['read', 'notify'],                value: bytesToHex(config.announcePayload) },
+          { uuid: CHAR_INBOX,    properties: ['write', 'writeWithoutResponse'], value: '' },
+          { uuid: CHAR_RELAY,    properties: ['write', 'writeWithoutResponse'], value: '' },
+          { uuid: CHAR_ACK,      properties: ['notify'],                        value: '' },
         ],
       },
     ])
 
-    // Start advertising
     startAdvertising({
       serviceUUIDs: config.serviceUUIDs ?? [MESH_SERVICE_UUID],
       localName:    config.localName,
     })
+
+    // FIX (performance): one global timer evicts stale partial streams across
+    // all active sessions — eliminates N independent setInterval timers.
+    this._evictTimer = setInterval(() => {
+      for (const session of this._sessions.values()) {
+        evictStaleStreams(session.pendingStreams, STREAM_ASSEMBLY_TIMEOUT_MS)
+      }
+    }, STREAM_ASSEMBLY_TIMEOUT_MS)
 
     this._attachEvents()
   }
@@ -110,60 +96,56 @@ export class BleTransport {
     if (!this._running) return
     this._running = false
 
+    if (this._evictTimer) { clearInterval(this._evictTimer); this._evictTimer = null }
+
     stopAdvertising()
     stopScan()
 
     for (const session of this._sessions.values()) session.close()
     this._sessions.clear()
-
     for (const fn of this._cleanupFns) fn()
     this._cleanupFns = []
   }
 
-  // ─── Outbound API ────────────────────────────────────────────────────────────
+  // ── Outbound API ──────────────────────────────────────────────────────────────
 
-  /**
-   * Send raw packet bytes to a specific peer via GATT.
-   * Opens a new session if one doesn't exist and the pool has room.
-   */
   async sendTo(peerId: string, raw: Uint8Array, relay = false): Promise<void> {
     let session = this._sessions.get(peerId)
-
     if (!session) {
       if (this._sessions.size >= MAX_CONCURRENT_CONNECTIONS) {
-        throw new Error('Connection pool full — cannot open another session')
+        throw new Error('Connection pool full')
       }
+      // FIX (reliability + battery): pass contact status so session uses correct idle timeout
       session = this._openSession(peerId)
       await session.open()
     }
-
     await session.sendPacket(raw, relay)
   }
 
-  /** Update the ANNOUNCE characteristic value and notify subscribers */
   updateAnnounce(announcePayload: Uint8Array): void {
-    this._announceHex = bytesToHex(announcePayload)
-    updateCharacteristicValue(MESH_SERVICE_UUID, CHAR_ANNOUNCE, this._announceHex, true)
+    updateCharacteristicValue(MESH_SERVICE_UUID, CHAR_ANNOUNCE, bytesToHex(announcePayload), true)
   }
 
-  /** Push an ACK to all subscribed centrals */
   notifyAck(acknowledgedPacketIdHex: string): void {
     updateCharacteristicValue(MESH_SERVICE_UUID, CHAR_ACK, acknowledgedPacketIdHex, true)
   }
 
   getConnectedPeerIds(): string[] {
-    return Array.from(this._sessions.keys())
+    return Array.from(this._sessions.entries())
+      .filter(([, s]) => s.state === 'connected')
+      .map(([id]) => id)
   }
 
-  // ─── Private: session pool ───────────────────────────────────────────────────
+  // ── Private: session pool ────────────────────────────────────────────────────
 
   private _openSession(deviceId: string): BleGattSession {
+    // FIX (reliability + battery): ask the engine whether this is a known contact
+    const isKnownContact = this._callbacks.isKnownContact(deviceId)
+
     const callbacks: SessionCallbacks = {
-      onAnnounce: (id, tokenHash, fingerprint) => {
-        this._callbacks.onPeerConnected(id, tokenHash, fingerprint)
-      },
-      onPacketAssembled: (id, raw, charUUID) => {
-        const isRelay = charUUID.toLowerCase() === CHAR_RELAY.toLowerCase()
+      onAnnounce:        (id, th, fp) => this._callbacks.onPeerConnected(id, th, fp),
+      onPacketAssembled: (id, raw, ch) => {
+        const isRelay = ch.toLowerCase() === CHAR_RELAY.toLowerCase()
         this._callbacks.onPacket(id, raw, isRelay)
       },
       onDisconnected: (id) => {
@@ -172,43 +154,33 @@ export class BleTransport {
       },
     }
 
-    const session = new BleGattSession(deviceId, callbacks)
+    const session = new BleGattSession(deviceId, callbacks, isKnownContact)
     this._sessions.set(deviceId, session)
     return session
   }
 
-  // ─── Private: munim-bluetooth event wiring ──────────────────────────────────
+  // ── Private: event wiring ────────────────────────────────────────────────────
 
   private _attachEvents(): void {
-    // Peripheral side: a central wrote to CHAR_INBOX or CHAR_RELAY
-    const removeWriteListener = addEventListener('peripheralWriteRequest', (ev) => {
-      const charUUID = ev.characteristicUUID.toLowerCase()
-      if (charUUID !== CHAR_INBOX.toLowerCase() && charUUID !== CHAR_RELAY.toLowerCase()) return
-
-      const frame = hexToBytes(ev.value)
+    const removeWrite = addEventListener('peripheralWriteRequest', (ev) => {
+      const ch = ev.characteristicUUID.toLowerCase()
+      if (ch !== CHAR_INBOX.toLowerCase() && ch !== CHAR_RELAY.toLowerCase()) return
       const session = this._getOrCreatePeripheralSession(ev.centralId)
-      session.handleInboundFrame(ev.characteristicUUID, frame)
+      session.handleInboundFrame(ev.characteristicUUID, hexToBytes(ev.value))
     })
 
-    // Central side: a peripheral pushed a notification to CHAR_ACK
-    const removeCharListener = addEventListener('characteristicValueChanged', (ev) => {
-      const charUUID = ev.characteristicUUID.toLowerCase()
-
-      if (charUUID === CHAR_ACK.toLowerCase()) {
-        // ACK notification from a peripheral we connected to
+    const removeChar = addEventListener('characteristicValueChanged', (ev) => {
+      if (ev.characteristicUUID.toLowerCase() === CHAR_ACK.toLowerCase()) {
         this._callbacks.onAck(ev.deviceId, ev.value)
         return
       }
-
-      // If the peripheral sent us data via notify on some other char, route to session
       const session = this._sessions.get(ev.deviceId)
       if (session && ev.value) {
         session.handleInboundFrame(ev.characteristicUUID, hexToBytes(ev.value))
       }
     })
 
-    // Device disconnected
-    const removeDisconnectListener = addEventListener('deviceDisconnected', (ev) => {
+    const removeDisconnect = addEventListener('deviceDisconnected', (ev) => {
       const session = this._sessions.get(ev.deviceId)
       if (session) {
         session.close()
@@ -217,19 +189,12 @@ export class BleTransport {
       }
     })
 
-    this._cleanupFns.push(removeWriteListener, removeCharListener, removeDisconnectListener)
+    this._cleanupFns.push(removeWrite, removeChar, removeDisconnect)
   }
 
-  /**
-   * When acting as Peripheral, incoming centrals don't have sessions yet.
-   * We lazily create a lightweight session to track their chunk state.
-   */
   private _getOrCreatePeripheralSession(centralId: string): BleGattSession {
     let session = this._sessions.get(centralId)
-    if (!session) {
-      session = this._openSession(centralId)
-      // No need to call session.open() — they connected to us
-    }
+    if (!session) session = this._openSession(centralId)
     return session
   }
 }

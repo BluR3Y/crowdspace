@@ -16,6 +16,7 @@
  * Will NOT work in Expo Go — you need a development build.
  * Run: npx expo run:ios  OR  npx expo run:android
  */
+
 import React, {
   useCallback,
   useEffect,
@@ -34,6 +35,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import 'react-native-get-random-values';
 
 // ─── Import from your mesh core ─────────────────────────────────────────────
 // Adjust this path to wherever you placed the src/mesh/ folder.
@@ -280,7 +282,7 @@ export default function MeshDemoScreen() {
     if (!engine) return
     // Generate a fake remote key pair to simulate adding a contact
     const theirKP = generateIdentityKeyPair()
-    const contact = engine.addContactFromPublicKey(theirKP.publicKey, 'Test Contact')
+    const contact = engine.addContactFromPublicKey(theirKP.publicKey, theirKP.signingPublicKey, 'Test Contact')
     logEvent(`Contact added: ${contact.alias} (${contact.id.slice(0, 8)})`)
   }, [engine, logEvent])
 
@@ -420,7 +422,7 @@ export default function MeshDemoScreen() {
             {(engine?.getContacts() ?? []).length === 0 ? (
               <Text style={styles.cardSub}>
                 No contacts yet. In production, add contacts via QR code:{'\n'}
-                engine.addContactFromPublicKey(theirPublicKey, 'Alice')
+                engine.addContactFromPublicKey(theirPublicKey, theirSigningPublicKey, 'Alice')
               </Text>
             ) : (engine?.getContacts() ?? []).map(c => (
               <View key={c.id} style={styles.contactRow}>
