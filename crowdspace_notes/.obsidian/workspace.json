@@ -4,21 +4,17 @@
     "type": "split",
     "children": [
       {
-        "id": "5a41dbf236d26e71",
+        "id": "442cd452a3c337ab",
         "type": "tabs",
         "children": [
           {
-            "id": "f1213321bd0f0c8f",
+            "id": "296884e6e1a0b720",
             "type": "leaf",
             "state": {
-              "type": "markdown",
-              "state": {
-                "file": "CrowdSpace Mission.md",
-                "mode": "source",
-                "source": false
-              },
+              "type": "empty",
+              "state": {},
               "icon": "lucide-file",
-              "title": "CrowdSpace Mission"
+              "title": "New tab"
             }
           }
         ]
@@ -41,7 +37,9 @@
               "type": "file-explorer",
               "state": {
                 "sortOrder": "alphabetical",
-                "autoReveal": false
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
               },
               "icon": "lucide-folder-closed",
               "title": "Files"
@@ -78,7 +76,8 @@
       }
     ],
     "direction": "horizontal",
-    "width": 300
+    "width": 300,
+    "collapsed": true
   },
   "right": {
     "id": "ff6015221147b131",
@@ -182,19 +181,20 @@
       "bases:Create new base": false
     }
   },
-  "active": "f315134e6a094849",
+  "active": "296884e6e1a0b720",
   "lastOpenFiles": [
+    "Architecture Design.md",
     "CrowdSpace Mission.md",
     "Bluetooth Low Energy/BLE Central Implementations.md",
+    "Attachments/Pasted image 20260507001335.png",
+    "Attachments/Pasted image 20260506235339.png",
+    "BLE Peripheral Mode.md",
     "Bluetooth Low Energy/BLE Overview.md",
     "Bluetooth Low Energy/BLE Peripheral Implementations.md",
-    "BLE Peripheral Mode.md",
     "Bluetooth Low Energy",
     "todo.md",
     "Attachments/Pasted image 20260507175141.png",
     "Attachments/Pasted image 20260507001604.png",
-    "Attachments/Pasted image 20260507001335.png",
-    "Attachments/Pasted image 20260506235339.png",
     "Attachments",
     "Pasted image 20260506234541.png",
     "Pasted image 20260506234802.png"
